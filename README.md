@@ -1,79 +1,61 @@
-# Column Segment Store
+# columns：本地列式分段库
 
-本地列式读取组件。`append(rows)` 将一批等长列作为一个 SQLite 事务发布，每列单独编码，同行以位置对齐。`scan(projection, where=(column, value))` 先解码等值筛选列，只对存在命中的批次解码投影列。结果按写入批次及批内行顺序返回。必要列损坏时抛出 `CorruptColumn`。无需读取的列可以独立于本次扫描。
+`columns.py` 提供 `ColumnStore`：按行组（每组 1–64 行、最多 4,096 个位置、最多 8 列）
+写入与等值查询的本地 SQLite 列式存储，支持分组游标、退役与组配额。
 
-库内只支持一种固定 schema，有 `int`、`str` 两种列类型和显式空值。空值可以通过与 `None` 等值筛选。每次扫描从 SQLite 的同一读事务取列。当前编码为 JSON，无列统计、编码演进或页级读取。
+## 列式归档：一处介质故障仍可按需查询
 
-Python 3.9+ 标准库，无需安装依赖，也不需要额外部署进程。
+分组库可以把当时可见的行组封存到三个独立故障域，之后原库即可下线：
 
-## 分组模式、退役与额度
+- `ColumnStore.export_archive(columns, put)`：在单个 SQLite 读视图中列出全部可见
+  行组的位置 `(segment_id, group_index)`、顺序与行数，连同库的列合同和本次保留的列
+  写入清单（`bytes`，可转交独立进程）。每个列值按行条带化到三个故障域
+  （前半、后半、异或校验块），`put(shard, column, data)` 把一段非空、不超过 8 KiB
+  的字节追加到本次调用中该故障域、该列的字节流。任何一路丢失都可用另外两路重建。
+- `ColumnArchive(manifest, fetch)`：离线读取。构造和 `positions()` 不取列流；
+  `read_group(position, projection, *, where=None)` 的投影顺序、组内行序、等值谓词
+  与 `None` 匹配沿用原 `scan`。`fetch(shard, column, offset, length)` 每次最多取
+  4 KiB；交付内容一律按清单内的摘要校验，与当前清单绑定。
 
-在构造时同时给出 `group_rows`（1–64）和 `group_limit`（1–4096）即可启用分组模式，设置保存在库内，重开时可省略，显式传入必须与库内一致。旧库启用时每个历史批次按一个行组接入，保留原批次 ID；启用失败（批次超限、行组超限、列 JSON 超过 384 KiB 等）抛 `ValueError`，旧库仍可按原接口打开。未启用分组的库完全沿用原行为。
-
-- `append(rows)` 接受单遍迭代器，按 `group_rows` 行流式切成连续行组，最后一组可较短；批次 ID 递增且不重用。字符串不超过 1024 个 UTF-8 字节、整数为有符号 64 位。额度不足时抛 `columns.CapacityExceeded`，带 `required_groups` 与 `limit`，本次读取到的内容不会部分发布。
-- `open_scan(projection, *, where=None)` 固定当时可见的 `(segment_id, group_index)` 顺序并返回不透明 `scan_id`；同库最多 4 个打开的查询，单个查询最多 4096 个位置。游标状态全部在 SQLite 中，进程退出、库重开或换一个实例后同一个 `scan_id` 仍可继续，读游标不会长期持有 SQLite 读事务。
-- `read_group(scan_id)` 每次交付一个行组 `(position, rows)`；没有匹配也交付该位置和空元组，全部确认后返回 `None`。重复读取在确认前返回同一结果。`confirm_group(scan_id, position)` 只推进当前已成功交付的位置；`close_scan(scan_id)` 放弃剩余交付义务。
-- `retire(segment_id)` 让批次对原 `scan` 和之后打开的查询立即不可见；已经打开的查询仍按打开时的承诺交付。`used_groups()` = 当前可见行组 + 仍欠非空结果或 `CorruptColumn` 的退役行组；同一行组被多个游标需要只占一个额度，只欠空结果的位置不占额度。确认或关闭释放最后一份义务后，额度立即可供其他实例的 `append` 使用。
-
-### 最小例子：退役后继续交付旧查询，额度不足时再重试
+### 最小可运行例子（`python3 demo_archive.py`）
 
 ```python
-from pathlib import Path
-from tempfile import TemporaryDirectory
-from columns import CapacityExceeded, ColumnStore
+from columns import ColumnArchive, ColumnStore
 
-schema = {"name": str, "value": int, "region": str}
-with TemporaryDirectory() as directory:
-    path = Path(directory) / "samples.db"
-    store = ColumnStore(path, schema, group_rows=2, group_limit=4)
+store = ColumnStore("demo.db", {"key": int, "payload": str}, group_rows=4, group_limit=8)
+store.append([{"key": i, "payload": f"row-{i}"} for i in range(8)])
 
-    segment = store.append([
-        {"name": "e0", "value": 0, "region": "east"},
-        {"name": "w0", "value": 1, "region": "west"},
-        {"name": "e1", "value": 2, "region": "east"},
-        {"name": "w1", "value": 3, "region": "west"},
-        {"name": "n0", "value": 4, "region": "north"},
-        {"name": "n1", "value": 5, "region": "north"},
-    ])
-    scan_id = store.open_scan(["name"], where=("region", "east"))
-    position, rows = store.read_group(scan_id)  # ((segment, 0), (("e0",),))
-    store.confirm_group(scan_id, position)
-    store.read_group(scan_id)                  # group 1 delivered, not yet confirmed
+streams = {}
+def put(shard, column, data):                      # 三个故障域 = 三个本地字节流
+    streams.setdefault((shard, column), bytearray()).extend(data)
+manifest = store.export_archive(["key", "payload"], put)
 
-    store.retire(segment)          # 新查询立刻看不到该批次
-    assert store.scan(["name"]) == ()
-    assert store.used_groups() == 1  # 旧游标仍欠行组 1 的非空结果；行组 2 只欠空结果，不计费
+def fetch(shard, column, offset, length):
+    if shard == 1:
+        raise OSError("故障域 1 离线")              # 少一路仍可查询
+    return bytes(streams[(shard, column)][offset:offset + length])
 
-    try:
-        # 八个行需要四个新行组：1（仍占用）+ 4 > 额度 4
-        store.append([{"name": "x", "value": 9, "region": "north"}] * 8)
-    except CapacityExceeded as error:
-        print(error.required_groups, error.limit)  # 5 4：等旧查询释放额度后重试
-
-    position, rows = store.read_group(scan_id)     # 退役后仍交付承诺的行组 1
-    store.confirm_group(scan_id, position)
-    position, rows = store.read_group(scan_id)     # 行组 2 的空结果也按位交付
-    store.confirm_group(scan_id, position)
-    assert store.read_group(scan_id) is None
-    assert store.used_groups() == 0                # 义务结束，额度全部归还
-    store.append([{"name": "x", "value": 9, "region": "north"}] * 4)  # 现在可以写入
+archive = ColumnArchive(manifest, fetch)
+position = archive.positions()[0]
+archive.read_group(position, ["payload"], where=("key", 3))   # (('row-3',),)
 ```
 
-注意重试 `append` 的时机：`CapacityExceeded` 是在写入事务内判定的，调用方不需要做任何清理；等持有退役行组义务的游标执行 `confirm_group` 或 `close_scan` 后（可在另一个进程里发生），用同样的迭代器重新调用 `append` 即可。
+### 调用方如何处理读写失败
 
-## 运行
+- **写入（`put` 抛错）**：异常原样传给调用方，本次清单不会返回。丢弃这次未发布的
+  半成品流，换一组新流重新调用 `export_archive` 即可；原库不受影响，仍按原接口服务。
+- **读取（`fetch` 抛 `OSError`、短读或交回他档字节）**：单个故障域完全失效或交回
+  错误字节时查询照常交付；错误字节通不过清单摘要，不会被交付。若某列未随本次清单
+  归档，或所需片段在两路及以上介质都取不到、无法验证，`read_group` 抛
+  `ArchiveUnavailable`（含 `position`、`column`，`reason` 为 `not_archived` 或
+  `unreadable`），一次调用只交付完整结果或报错。谓词无命中时直接返回 `()`，
+  不会请求投影列的正文。
 
-```sh
-python3 -m venv .venv
-.venv/bin/python -m pip check
-.venv/bin/python -m unittest -v
-.venv/bin/python demo.py
+## 测试
+
+```
+python3 -m unittest test_columns test_grouped test_archive test_rss_acceptance test_archive_acceptance
 ```
 
-`test_rss_acceptance.py` 会在干净的 `-I` 子进程里追加 61,440 行（960 个行组）并在另一个干净子进程中退役、读取，断言两个进程从导入库到操作结束的峰值 RSS 增量各不超过 40 MiB。
-
-```text
-跨两段投影并过滤 east → (('api', 12), ('cache', None))
-错误类型拒绝，扫描结果保持原两行
-分组模式：退役后旧游标仍交付 (('e1',),)，额度 2 → 1 → 0，重试追加成功
-```
+其中 `test_archive_acceptance` 在干净子进程中用 1,152 个 64 行组、每行 1,024 字节
+文本验证流式封存：从打开库到取得清单，峰值 RSS 增量不超过 48 MiB。

@@ -1,5 +1,6 @@
-"""Local column segments with grouped delivery, retirement and group quota."""
+"""Local column segments with grouped delivery, retirement, group quota and archives."""
 
+import hashlib
 import json
 import sqlite3
 from contextlib import closing, contextmanager
@@ -17,9 +18,29 @@ MAX_LEGACY_COLUMN_BYTES = 384 * 1024
 INT64_MIN = -(2 ** 63)
 INT64_MAX = 2 ** 63 - 1
 
+# Archive format constants.
+ARCHIVE_MAGIC = b"CLA1"
+ARCHIVE_VERSION = 1
+ARCHIVE_SHARDS = 3
+ARCHIVE_DIGEST_BYTES = 8
+ARCHIVE_MAX_PUT = 8 * 1024
+ARCHIVE_MAX_FETCH = 4 * 1024
+ARCHIVE_MAX_MANIFEST = 64 * 1024 * 1024
+MAX_ENCODED_VALUE = 1 + MAX_STRING_BYTES  # type tag plus the largest grouped string
+
 
 class CorruptColumn(RuntimeError):
     pass
+
+
+class ArchiveUnavailable(Exception):
+    """A query cannot be delivered completely from the archive's fault domains."""
+
+    def __init__(self, position, column, reason):
+        super().__init__(f"archive cannot deliver {position}/{column}: {reason}")
+        self.position = position
+        self.column = column
+        self.reason = reason
 
 
 class CapacityExceeded(Exception):
@@ -29,6 +50,22 @@ class CapacityExceeded(Exception):
         super().__init__(f"required groups {required_groups} exceed group limit {limit}")
         self.required_groups = required_groups
         self.limit = limit
+
+
+def _valid_value(schema, name, value):
+    return value is None or type(value) is schema[name]
+
+
+def _validate_query(schema, projection, where):
+    projection = tuple(projection)
+    if not projection or len(set(projection)) != len(projection) \
+            or any(name not in schema for name in projection):
+        raise ValueError("projection must contain unique known columns")
+    if where is not None:
+        filter_name, expected = where
+        if filter_name not in schema or not _valid_value(schema, filter_name, expected):
+            raise ValueError("invalid equality predicate")
+    return projection
 
 
 class ColumnStore:
@@ -127,7 +164,7 @@ class ColumnStore:
         return isinstance(value, int) and not isinstance(value, bool) and low <= value <= high
 
     def _valid(self, name, value):
-        return value is None or type(value) is self._schema[name]
+        return _valid_value(self._schema, name, value)
 
     def _check_row(self, row):
         if not isinstance(row, dict) or row.keys() != self._schema.keys():
@@ -225,15 +262,7 @@ class ColumnStore:
 
     # ------------------------------------------------------------------- scan
     def _validate_query(self, projection, where):
-        projection = tuple(projection)
-        if not projection or len(set(projection)) != len(projection) \
-                or any(name not in self._schema for name in projection):
-            raise ValueError("projection must contain unique known columns")
-        if where is not None:
-            filter_name, expected = where
-            if filter_name not in self._schema or not self._valid(filter_name, expected):
-                raise ValueError("invalid equality predicate")
-        return projection
+        return _validate_query(self._schema, projection, where)
 
     def scan(self, projection, *, where=None):
         projection = self._validate_query(projection, where)
@@ -487,3 +516,362 @@ class ColumnStore:
         retained = db.execute(
             "SELECT COUNT(*) FROM (SELECT DISTINCT segment, gindex FROM obligations)").fetchone()[0]
         return visible + retained
+
+    # ------------------------------------------------------------- archiving
+    def export_archive(self, columns, put):
+        """Seal the visible groups of the selected columns into three fault domains.
+
+        ``put(shard, column, data)`` appends a nonempty chunk of at most 8 KiB to
+        this call's stream for that fault domain and column.  The returned
+        manifest is a ``bytes`` value that a standalone ``ColumnArchive`` can
+        open without touching this store.
+        """
+        if not self._enabled:
+            raise ValueError("archiving requires group_rows and group_limit to be enabled")
+        try:
+            selected = tuple(columns)
+        except TypeError:
+            raise ValueError("columns must be a nonempty sequence of unique known columns") from None
+        if not selected or any(not isinstance(name, str) for name in selected) \
+                or len(set(selected)) != len(selected) \
+                or any(name not in self._schema for name in selected):
+            raise ValueError("columns must be a nonempty sequence of unique known columns")
+        if not callable(put):
+            raise ValueError("put must be callable")
+        tables = {}
+        with self._transaction() as db:
+            groups = db.execute(
+                "SELECT segment, gindex, rows FROM groups WHERE retired = 0 "
+                "ORDER BY segment, gindex").fetchall()
+            if len(groups) > MAX_SCAN_POSITIONS:
+                raise ValueError("an archive can cover at most 4096 positions")
+            for name in selected:
+                tables[name] = self._export_column(db, name, groups, put)
+        return self._build_manifest(selected, groups, tables)
+
+    def _export_column(self, db, name, groups, put):
+        table = bytearray()
+        buffers = [bytearray() for _ in range(ARCHIVE_SHARDS)]
+        for segment, gindex, count in groups:
+            for value in self._decode_group(db, segment, gindex, name, count):
+                if isinstance(value, str) and len(value.encode("utf-8")) > MAX_STRING_BYTES:
+                    raise ValueError(f"legacy value in {segment}/{name} exceeds the grouped string limit")
+                if isinstance(value, int) and not INT64_MIN <= value <= INT64_MAX:
+                    raise ValueError(f"legacy value in {segment}/{name} exceeds the grouped integer limit")
+                encoded = _encode_value(value)
+                _write_varint(table, len(encoded))
+                table += hashlib.sha256(encoded).digest()[:ARCHIVE_DIGEST_BYTES]
+                for shard, fragment in enumerate(_stripe(encoded)):
+                    buffers[shard] += fragment
+                    while len(buffers[shard]) >= ARCHIVE_MAX_PUT:
+                        put(shard, name, bytes(buffers[shard][:ARCHIVE_MAX_PUT]))
+                        del buffers[shard][:ARCHIVE_MAX_PUT]
+        for shard in range(ARCHIVE_SHARDS):
+            if buffers[shard]:
+                put(shard, name, bytes(buffers[shard]))
+        return bytes(table)
+
+    def _build_manifest(self, selected, groups, tables):
+        header = {
+            "version": ARCHIVE_VERSION,
+            "schema": {name: kind.__name__ for name, kind in self._schema.items()},
+            "columns": list(selected),
+            "positions": [[segment, gindex, rows] for segment, gindex, rows in groups],
+            "tables": {},
+        }
+        tail = bytearray()
+        for name in selected:
+            table = tables[name]
+            header["tables"][name] = [len(tail), len(table)]
+            tail += table
+        encoded_header = json.dumps(header, separators=(",", ":")).encode("utf-8")
+        manifest = ARCHIVE_MAGIC + len(encoded_header).to_bytes(4, "big") + encoded_header + tail
+        if len(manifest) > ARCHIVE_MAX_MANIFEST:
+            raise ValueError("manifest exceeds 64 MiB")
+        return bytes(manifest)
+
+
+# ------------------------------------------------------------------ archiving
+def _write_varint(out, value):
+    while True:
+        byte = value & 0x7F
+        value >>= 7
+        if value:
+            out.append(byte | 0x80)
+        else:
+            out.append(byte)
+            return
+
+
+def _read_varint(blob, position):
+    result = 0
+    shift = 0
+    while True:
+        if position >= len(blob) or shift > 63:
+            raise ValueError("malformed manifest")
+        byte = blob[position]
+        position += 1
+        result |= (byte & 0x7F) << shift
+        if not byte & 0x80:
+            return result, position
+        shift += 7
+
+
+def _encode_value(value):
+    if value is None:
+        return b"\x00"
+    if isinstance(value, int):
+        return b"\x01" + value.to_bytes(8, "big", signed=True)
+    return b"\x02" + value.encode("utf-8")
+
+
+def _decode_value(data):
+    tag = data[0]
+    if tag == 0:
+        if len(data) != 1:
+            raise ValueError("invalid encoded value")
+        return None
+    if tag == 1:
+        if len(data) != 9:
+            raise ValueError("invalid encoded value")
+        return int.from_bytes(data[1:], "big", signed=True)
+    if tag == 2:
+        try:
+            return data[1:].decode("utf-8")
+        except UnicodeDecodeError:
+            raise ValueError("invalid encoded value") from None
+    raise ValueError("invalid encoded value")
+
+
+def _xor_bytes(left, right):
+    return (int.from_bytes(left, "big") ^ int.from_bytes(right, "big")).to_bytes(len(left), "big")
+
+
+def _stripe(encoded):
+    """Split an encoded value into two halves plus an XOR parity block."""
+    half = (len(encoded) + 1) // 2
+    first = encoded[:half]
+    second = encoded[half:]
+    padded = second + b"\x00" * (len(first) - len(second))
+    return first, second, _xor_bytes(first, padded)
+
+
+def _reassemble(first, second, fragments, offsets):
+    """Rebuild an encoded value from any two of its three fragments."""
+    if (first, second) == (0, 1):
+        return fragments[0] + fragments[1]
+    second_length = offsets[1][1]
+    if (first, second) == (0, 2):
+        return fragments[0] + _xor_bytes(fragments[2], fragments[0])[:second_length]
+    padded = fragments[1] + b"\x00" * (offsets[2][1] - second_length)
+    return _xor_bytes(fragments[2], padded) + fragments[1]
+
+
+def _parse_table(blob, positions):
+    """Validate a column table, returning per-group (table offset, shard bases)."""
+    groups_meta = []
+    position = 0
+    off0 = off1 = off2 = 0
+    for _segment, _gindex, rows in positions:
+        groups_meta.append((position, off0, off1, off2))
+        for _ in range(rows):
+            encoded_length, position = _read_varint(blob, position)
+            if not 1 <= encoded_length <= MAX_ENCODED_VALUE:
+                raise ValueError("malformed manifest")
+            position += ARCHIVE_DIGEST_BYTES
+            if position > len(blob):
+                raise ValueError("malformed manifest")
+            half = (encoded_length + 1) // 2
+            off0 += half
+            off1 += encoded_length - half
+            off2 += half
+    if position != len(blob):
+        raise ValueError("malformed manifest")
+    return tuple(groups_meta)
+
+
+def _row_fragment(blob, group_meta, row):
+    """Locate one row's encoded length, digest and per-shard fragment ranges."""
+    position, off0, off1, off2 = group_meta
+    for current in range(row + 1):
+        encoded_length, position = _read_varint(blob, position)
+        digest = blob[position:position + ARCHIVE_DIGEST_BYTES]
+        position += ARCHIVE_DIGEST_BYTES
+        half = (encoded_length + 1) // 2
+        rest = encoded_length - half
+        if current == row:
+            return digest, ((off0, half), (off1, rest), (off2, half))
+        off0 += half
+        off1 += rest
+        off2 += half
+
+
+class ColumnArchive:
+    """Offline reader for a manifest produced by ``ColumnStore.export_archive``.
+
+    ``fetch(shard, column, offset, length)`` returns ``length`` bytes of the
+    stream that the matching ``put`` calls wrote.  Any single fault domain may
+    raise ``OSError``, short-read or hand back foreign bytes; delivered content
+    is always verified against the digests bound to this manifest.
+    """
+
+    def __init__(self, manifest, fetch):
+        if not callable(fetch):
+            raise ValueError("fetch must be callable")
+        self._fetch = fetch
+        self._schema, self._columns, self._positions, self._tables = self._parse(manifest)
+        self._by_position = {(segment, gindex): index
+                             for index, (segment, gindex, _rows) in enumerate(self._positions)}
+        self._bad_shards = set()
+
+    @staticmethod
+    def _parse(manifest):
+        if not isinstance(manifest, (bytes, bytearray, memoryview)):
+            raise ValueError("manifest must be bytes")
+        blob = bytes(manifest)
+        if len(blob) < 8 or blob[:4] != ARCHIVE_MAGIC:
+            raise ValueError("malformed manifest")
+        header_length = int.from_bytes(blob[4:8], "big")
+        if header_length > len(blob) - 8:
+            raise ValueError("malformed manifest")
+        try:
+            header = json.loads(blob[8:8 + header_length])
+        except ValueError:
+            raise ValueError("malformed manifest") from None
+        tail = blob[8 + header_length:]
+        if not isinstance(header, dict) or header.get("version") != ARCHIVE_VERSION:
+            raise ValueError("malformed manifest")
+        schema = header.get("schema")
+        if not isinstance(schema, dict) or not 1 <= len(schema) <= 8 \
+                or any(not isinstance(name, str) or not name or kind not in ("int", "str")
+                       for name, kind in schema.items()):
+            raise ValueError("malformed manifest")
+        schema = {name: {"int": int, "str": str}[kind] for name, kind in schema.items()}
+        columns = header.get("columns")
+        if not isinstance(columns, list) or not 1 <= len(columns) <= 8 \
+                or any(not isinstance(name, str) for name in columns) \
+                or len(set(columns)) != len(columns) \
+                or any(name not in schema for name in columns):
+            raise ValueError("malformed manifest")
+        positions = header.get("positions")
+        if not isinstance(positions, list) or len(positions) > MAX_SCAN_POSITIONS:
+            raise ValueError("malformed manifest")
+        parsed_positions = []
+        seen = set()
+        for entry in positions:
+            if not isinstance(entry, list) or len(entry) != 3 \
+                    or any(not isinstance(value, int) or isinstance(value, bool) for value in entry):
+                raise ValueError("malformed manifest")
+            segment, gindex, rows = entry
+            if segment < 0 or gindex < 0 or not 1 <= rows <= 64:
+                raise ValueError("malformed manifest")
+            if (segment, gindex) in seen:
+                raise ValueError("malformed manifest")
+            seen.add((segment, gindex))
+            parsed_positions.append((segment, gindex, rows))
+        tables_header = header.get("tables")
+        if not isinstance(tables_header, dict) or set(tables_header) != set(columns):
+            raise ValueError("malformed manifest")
+        tables = {}
+        for name in columns:
+            location = tables_header[name]
+            if not isinstance(location, list) or len(location) != 2 \
+                    or any(not isinstance(value, int) or isinstance(value, bool) or value < 0
+                           for value in location):
+                raise ValueError("malformed manifest")
+            offset, length = location
+            if offset + length > len(tail):
+                raise ValueError("malformed manifest")
+            table_blob = tail[offset:offset + length]
+            tables[name] = (table_blob, _parse_table(table_blob, parsed_positions))
+        return schema, tuple(columns), tuple(parsed_positions), tables
+
+    def positions(self):
+        return tuple((segment, gindex) for segment, gindex, _rows in self._positions)
+
+    def read_group(self, position, projection, *, where=None):
+        if not isinstance(position, tuple) or len(position) != 2 \
+                or any(not isinstance(value, int) or isinstance(value, bool) for value in position):
+            raise ValueError("position must be an (segment_id, group_index) tuple")
+        group_index = self._by_position.get(position)
+        if group_index is None:
+            raise ValueError("position is not part of this archive")
+        projection = _validate_query(self._schema, projection, where)
+        row_count = self._positions[group_index][2]
+        cache = {}
+        if where is not None:
+            filter_name, expected = where
+            filtered = [self._read_value(position, group_index, filter_name, row)
+                        for row in range(row_count)]
+            cache[filter_name] = filtered
+            matched = [row for row, actual in enumerate(filtered) if actual == expected]
+            if not matched:
+                return ()
+        else:
+            matched = list(range(row_count))
+        columns = {}
+        for name in projection:
+            if name in cache:
+                columns[name] = cache[name]
+            else:
+                columns[name] = {row: self._read_value(position, group_index, name, row)
+                                 for row in matched}
+        return tuple(tuple(columns[name][row] for name in projection) for row in matched)
+
+    # --------------------------------------------------------------- fetching
+    def _read_value(self, position, group_index, name, row):
+        table = self._tables.get(name)
+        if table is None:
+            raise ArchiveUnavailable(position, name, "not_archived")
+        blob, groups_meta = table
+        digest, offsets = _row_fragment(blob, groups_meta[group_index], row)
+        fragments = {}
+        digest_failed = []
+        for first, second in self._pair_order():
+            if not self._ensure(name, fragments, offsets, first, second):
+                continue
+            candidate = _reassemble(first, second, fragments, offsets)
+            if hashlib.sha256(candidate).digest()[:ARCHIVE_DIGEST_BYTES] != digest:
+                digest_failed.append((first, second))
+                continue
+            for failed in digest_failed:
+                suspect = set(failed) - {first, second}
+                if len(suspect) == 1:
+                    self._bad_shards.update(suspect)
+            try:
+                return _decode_value(candidate)
+            except ValueError:
+                raise ArchiveUnavailable(position, name, "unreadable") from None
+        raise ArchiveUnavailable(position, name, "unreadable")
+
+    def _pair_order(self):
+        return sorted(((0, 1), (0, 2), (1, 2)),
+                      key=lambda pair: len(self._bad_shards.intersection(pair)))
+
+    def _ensure(self, name, fragments, offsets, *shards):
+        for shard in shards:
+            if shard not in fragments:
+                offset, length = offsets[shard]
+                data = self._fetch_range(shard, name, offset, length)
+                fragments[shard] = data
+                if data is None:
+                    self._bad_shards.add(shard)
+        return all(fragments[shard] is not None for shard in shards)
+
+    def _fetch_range(self, shard, column, offset, length):
+        parts = []
+        fetched = 0
+        while fetched < length:
+            want = min(ARCHIVE_MAX_FETCH, length - fetched)
+            try:
+                piece = self._fetch(shard, column, offset + fetched, want)
+            except OSError:
+                return None
+            if not isinstance(piece, (bytes, bytearray, memoryview)):
+                return None
+            piece = bytes(piece)
+            if len(piece) != want:
+                return None
+            parts.append(piece)
+            fetched += want
+        return b"".join(parts)
